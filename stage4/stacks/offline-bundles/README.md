@@ -32,9 +32,9 @@ and qualify installation and reboot before applying the four-job configuration.
 All four groups retain up to twelve visible archives. Adding a job makes its
 first run due immediately without resetting another group's persisted schedule.
 
-The public signing key is available at
-<https://offline-update-packages.anduinos.com/sign-cert.gpg> and from ESRP Sign at
-<https://esrp-sign.aiursoft.com/SigningKeys/PublicKey/fbf98d09-7062-486d-bbb0-19f4aae2c20e>.
+The public signing key is served directly from ESRP Sign at
+<https://esrp-sign.aiursoft.com/SigningKeys/PublicKey/fbf98d09-7062-486d-bbb0-19f4aae2c20e>
+(not mirrored in R2).
 Its SHA-256 is `a9722cf829803652c923a2fc5ecabc9212bab40b397d4698a31411ee9ce82ba6`,
 and its OpenPGP fingerprint is `1F6F41153EF0641A3E99201B84400FEB79DEFDDC`.
 The updater package checks the same SHA-256 when building. At startup, the worker
@@ -83,10 +83,9 @@ The production OpenPGP private key is generated and stored exclusively inside
 Aiursoft ESRP Sign (`fbf98d09-7062-486d-bbb0-19f4aae2c20e`), encrypted by
 Argon2id + AES-256-GCM and server Data Protection. Private key material never
 leaves ESRP Sign and is never written to this host. Only the exported binary
-public key is distributed in `/inputs/keys/bundle-signing.gpg` and R2
-`sign-cert.gpg`. A deliberate key rotation requires coordinated source review,
-new updater trust and old-client compatibility planning. Never silently replace
-`sign-cert.gpg`.
+public key is distributed from ESRP Sign and pinned in `/inputs/keys/bundle-signing.gpg`
+and the updater package build. A deliberate key rotation requires coordinated source
+review, new updater trust and old-client compatibility planning.
 
 Stop only this stack when pausing publication. Preserve the data volume; a later
 restart resumes the same schedule and unfinished archive.
