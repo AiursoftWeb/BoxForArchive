@@ -3,8 +3,8 @@
   "bucket": "anduinos-offline-updates",
   "state_directory": "/data",
   "signing": {
-    "home": "/signing",
-    "key": "8F083DFE22EEC13D5FCB525E1EBE8FD7C3DA8DF4",
+    "endpoint": "https://esrp-sign.aiursoft.com",
+    "key_id": "fbf98d09-7062-486d-bbb0-19f4aae2c20e",
     "trusted_keyring": "/inputs/keys/bundle-signing.gpg"
   },
   "interval_hours": 48,
@@ -35,5 +35,5 @@
       "summary": "Cumulative AnduinOS system and security updates."
     }
   ],
-  "trusted_keyring_sha256": "4aee607db52c652290045b0b77c30d62adecff7bf3f6d801a66d38f9db5693df"
+  "trusted_keyring_sha256": "a9722cf829803652c923a2fc5ecabc9212bab40b397d4698a31411ee9ce82ba6"
 }
