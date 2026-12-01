@@ -3,7 +3,7 @@ version: '3.9'
 services:
   web:
     image: pubhub.aiursoft.com/aiursoft/static:latest
-    entrypoint: ["sh", "-c", "/app/static --port 5000 --path /data --allow-directory-browsing"]
+    entrypoint: ["sh", "-c", "/app/static --port 5000 --path /data --allow-directory-browsing --max-speed-kbps 2048"]
     volumes:
       - download-data:/data:ro
     networks:
