@@ -30,3 +30,8 @@
 (hsts) {
 	header Strict-Transport-Security max-age=63072000
 }
+
+(rollout_retry) {
+	lb_try_duration 30s
+	lb_try_interval 500ms
+}

@@ -255,9 +255,10 @@ def validate_service(name: str, conf: dict):
             errors.append('deploy.update_config.delay must be a nonnegative duration')
 
     if stateless:
-        # 无状态服务规范
-        if conf.get('stop_grace_period') != '20s':
-            errors.append("stop_grace_period 应为 '20s'")
+        # 无状态服务规范（长流式/大传输服务允许延长排水窗口至 120s）
+        stop_grace_period = parse_duration_seconds(conf.get('stop_grace_period'))
+        if stop_grace_period is None or not (20 <= stop_grace_period <= 120):
+            errors.append("stop_grace_period 应介于 '20s' 到 '120s' 之间")
         if upd.get('order') != 'start-first':
             errors.append("deploy.update_config.order 应为 'start-first'")
     else:
@@ -293,6 +294,84 @@ def process_file(path: str):
             for e in errs:
                 print(f"      - {e}")
 
+
+def check_caddy_rollout_retry(base_dir: str) -> bool:
+    """
+    Ensure `(rollout_retry)` is defined in Caddy baseline/Caddyfile and every
+    `reverse_proxy` block across Caddy configs enables rollout retry
+    (`import rollout_retry` or explicit `lb_try_duration`).
+    """
+    print("\n→ Caddy reverse_proxy rollout_retry 检查")
+    all_ok = True
+    baseline_path = os.path.join(base_dir, 'stage2', 'images', 'sites', 'baseline')
+    standalone_caddyfile = os.path.join(base_dir, 'stage2', 'images', 'sites', 'Caddyfile')
+
+    snippet_source = baseline_path if os.path.exists(baseline_path) else standalone_caddyfile
+    if not os.path.exists(snippet_source):
+        print("  ⚠️ 未找到 Caddy baseline/Caddyfile，跳过")
+        return True
+
+    with open(snippet_source, encoding='utf-8') as f:
+        snippet_text = f.read()
+    if '(rollout_retry)' not in snippet_text or 'lb_try_duration' not in snippet_text:
+        print(f"  ❌ {os.path.relpath(snippet_source, base_dir)} 缺少 (rollout_retry) snippet 或 lb_try_duration")
+        all_ok = False
+
+    targets: list[str] = []
+    if os.path.exists(baseline_path):
+        for dirpath, _dirs, filenames in os.walk(base_dir):
+            parts = dirpath.split(os.sep)
+            if '.git' in parts or 'Dist' in parts:
+                continue
+            for fn in sorted(filenames):
+                if fn.endswith('.conf') and fn != 'cloudflare_ips.conf':
+                    targets.append(os.path.join(dirpath, fn))
+    else:
+        targets.append(standalone_caddyfile)
+
+    total_rp = 0
+    rp_re = re.compile(r'^\s*reverse_proxy\b(.*)$')
+    for fpath in targets:
+        rel = os.path.relpath(fpath, base_dir)
+        with open(fpath, encoding='utf-8') as f:
+            lines = f.readlines()
+        i = 0
+        while i < len(lines):
+            code = lines[i].split('#', 1)[0]
+            m = rp_re.match(code)
+            if not m:
+                i += 1
+                continue
+            total_rp += 1
+            start_line = i + 1
+            rest = m.group(1).rstrip()
+            if not rest.endswith('{'):
+                print(f"  ❌ {rel}:{start_line} reverse_proxy 缺少 rollout_retry 块")
+                all_ok = False
+                i += 1
+                continue
+            depth = code.count('{') - code.count('}')
+            body_lines: list[str] = []
+            i += 1
+            while i < len(lines) and depth > 0:
+                bc = lines[i].split('#', 1)[0]
+                depth += bc.count('{') - bc.count('}')
+                body_lines.append(bc)
+                i += 1
+            if depth != 0:
+                print(f"  ❌ {rel}:{start_line} reverse_proxy 花括号未闭合")
+                all_ok = False
+                continue
+            body_text = '\n'.join(body_lines)
+            if 'import rollout_retry' not in body_text and 'lb_try_duration' not in body_text:
+                print(f"  ❌ {rel}:{start_line} reverse_proxy 未启用 import rollout_retry")
+                all_ok = False
+
+    if all_ok:
+        print(f"  ✅ Caddy rollout_retry 检查通过（共 {total_rp} 个 reverse_proxy）")
+    return all_ok
+
+
 def main(root='./stage4'):
     for dirpath, _, filenames in os.walk(root):
         for fn in filenames:
@@ -302,6 +381,8 @@ def main(root='./stage4'):
     # FRP ↔ docker-compose port consistency (scans all stages)
     base_dir = os.path.normpath(os.path.join(root, '..'))
     check_frp_consistency(base_dir)
+    if not check_caddy_rollout_retry(base_dir):
+        sys.exit(1)
 
 
 if __name__ == '__main__':
