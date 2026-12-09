@@ -3,7 +3,8 @@ FROM pubhub.aiursoft.com/caddy:builder AS caddy-build-env
 RUN xcaddy build \
     --with github.com/ueffel/caddy-brotli \
     --with github.com/caddyserver/transform-encoder \
-    --with github.com/caddy-dns/cloudflare
+    --with github.com/caddy-dns/cloudflare \
+    --with github.com/mholt/caddy-ratelimit
 
 FROM pubhub.aiursoft.com/caddy:latest
 
