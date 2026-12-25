@@ -163,37 +163,209 @@ install_host_dependencies() {
 }
 
 function setup_docker_auto_clean() {
-    echo "Configuring Docker cleanup every 23 hours..."
+    echo "Configuring watermark-driven Docker cleanup every 30 minutes (with daily prune)..."
     local temp_dir
     local unit
     local changed=0
     temp_dir=$(mktemp -d)
 
-    # Keep the existing unit names so upgrades replace the old disk monitor.
+    cat > "$temp_dir/docker-disk-monitor.sh" <<'DISKMON_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOCKER_BIN=${DOCKER_BIN:-/usr/bin/docker}
+DF_BIN=${DF_BIN:-df}
+FAST_EXIT_PERCENT=${FAST_EXIT_PERCENT:-70}
+HIGH_WATERMARK_PERCENT=${HIGH_WATERMARK_PERCENT:-75}
+EMERGENCY_WATERMARK_PERCENT=${EMERGENCY_WATERMARK_PERCENT:-90}
+DAILY_INTERVAL_SECONDS=${DAILY_INTERVAL_SECONDS:-82800}
+PROTECT_WINDOW=${PROTECT_WINDOW:-2h}
+BUILDKIT_CONTAINER=${BUILDKIT_CONTAINER:-buildx_buildkit_aiur-global-builder0}
+BUILDKIT_HIGH_WATERMARK_MB=${BUILDKIT_HIGH_WATERMARK_MB:-200000}
+BUILDKIT_KEEP_STORAGE_MB=${BUILDKIT_KEEP_STORAGE_MB:-100000}
+BUILDKIT_EMERGENCY_KEEP_STORAGE_MB=${BUILDKIT_EMERGENCY_KEEP_STORAGE_MB:-50000}
+STAMP_FILE=${STAMP_FILE:-/var/lib/docker-disk-monitor/last-daily-prune}
+LOCK_FILE=${LOCK_FILE:-/run/docker-disk-monitor.lock}
+
+mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$STAMP_FILE")"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "docker-disk-monitor: another cleanup run is already in progress; exiting."
+    exit 0
+fi
+
+if [ -n "${DOCKER_ROOT_OVERRIDE:-}" ]; then
+    docker_root="$DOCKER_ROOT_OVERRIDE"
+else
+    docker_root=$("$DOCKER_BIN" info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+    if [ -z "$docker_root" ]; then
+        echo "docker-disk-monitor: docker daemon is not reachable; exiting."
+        exit 0
+    fi
+fi
+
+fs_percent() {
+    local path=$1
+    "$DF_BIN" -P --output=pcent "$path" 2>/dev/null | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print ($1 == "" ? 0 : $1 + 0) }'
+}
+
+get_disk_percent() {
+    local root_pct docker_pct
+    root_pct=$(fs_percent /)
+    root_pct=${root_pct:-0}
+    if [ -d "$docker_root" ]; then
+        docker_pct=$(fs_percent "$docker_root")
+        docker_pct=${docker_pct:-0}
+    else
+        docker_pct=0
+    fi
+    if [ "$docker_pct" -gt "$root_pct" ]; then
+        printf '%s' "$docker_pct"
+    else
+        printf '%s' "$root_pct"
+    fi
+}
+
+buildkit_running() {
+    local state
+    state=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$BUILDKIT_CONTAINER" 2>/dev/null || true)
+    [ "$state" = "true" ]
+}
+
+get_buildkit_mb() {
+    local du_out
+    du_out=$("$DOCKER_BIN" exec "$BUILDKIT_CONTAINER" buildctl du 2>/dev/null || true)
+    printf '%s\n' "$du_out" | awk '
+        /^Total:/ {
+            val = $2
+            num = val
+            sub(/[^0-9.].*$/, "", num)
+            unit = val
+            sub(/^[0-9.]+/, "", unit)
+            unit = tolower(unit)
+            if (num != "") {
+                n = num + 0
+                if (unit == "b") mb = n / 1000000
+                else if (unit == "kb") mb = n / 1000
+                else if (unit == "kib") mb = n * 1024 / 1000000
+                else if (unit == "mb") mb = n
+                else if (unit == "mib") mb = n * 1048576 / 1000000
+                else if (unit == "gb") mb = n * 1000
+                else if (unit == "gib") mb = n * 1073741824 / 1000000
+                else if (unit == "tb") mb = n * 1000000
+                else if (unit == "tib") mb = n * 1099511627776 / 1000000
+                else mb = 0
+                printf "%.0f\n", mb
+                found = 1
+                exit
+            }
+        }
+        END { if (!found) print 0 }
+    '
+}
+
+run_protected_prune() {
+    "$DOCKER_BIN" system prune -a -f --filter "until=${PROTECT_WINDOW}"
+    if buildkit_running; then
+        "$DOCKER_BIN" exec "$BUILDKIT_CONTAINER" buildctl prune --all \
+            --keep-storage "$BUILDKIT_KEEP_STORAGE_MB" \
+            --keep-duration "$PROTECT_WINDOW" || true
+    fi
+}
+
+run_emergency_prune_if_needed() {
+    local post_pct
+    post_pct=$(get_disk_percent)
+    if [ "$post_pct" -ge "$EMERGENCY_WATERMARK_PERCENT" ]; then
+        echo "docker-disk-monitor: disk usage still ${post_pct}% (>= ${EMERGENCY_WATERMARK_PERCENT}%) after protected prune; running emergency prune."
+        "$DOCKER_BIN" system prune -a -f
+        if buildkit_running; then
+            "$DOCKER_BIN" exec "$BUILDKIT_CONTAINER" buildctl prune --all \
+                --keep-storage "$BUILDKIT_EMERGENCY_KEEP_STORAGE_MB" || true
+        fi
+        post_pct=$(get_disk_percent)
+    fi
+    echo "docker-disk-monitor: cleanup complete; disk usage is now ${post_pct}% (docker_root=${docker_root})."
+}
+
+now=${NOW_EPOCH:-$(date +%s)}
+daily_due=1
+if [ -f "$STAMP_FILE" ]; then
+    last_daily=$(cat "$STAMP_FILE" 2>/dev/null || true)
+    if [[ "$last_daily" =~ ^[0-9]+$ ]] && [ $((now - last_daily)) -lt "$DAILY_INTERVAL_SECONDS" ]; then
+        daily_due=0
+    fi
+fi
+
+disk_pct=$(get_disk_percent)
+buildkit_mb=0
+has_buildkit=0
+if buildkit_running; then
+    has_buildkit=1
+fi
+
+if [ "$daily_due" -eq 0 ] && [ "$disk_pct" -lt "$FAST_EXIT_PERCENT" ]; then
+    if [ "$has_buildkit" -eq 0 ]; then
+        exit 0
+    fi
+    buildkit_mb=$(get_buildkit_mb)
+    if [ "$buildkit_mb" -le "$BUILDKIT_HIGH_WATERMARK_MB" ]; then
+        exit 0
+    fi
+elif [ "$has_buildkit" -eq 1 ]; then
+    buildkit_mb=$(get_buildkit_mb)
+fi
+
+if [ "$daily_due" -eq 1 ]; then
+    echo "docker-disk-monitor: daily cleanup due (disk=${disk_pct}%, docker_root=${docker_root}, buildkit=${buildkit_mb}MB); pruning data older than ${PROTECT_WINDOW}."
+    run_protected_prune
+    printf '%s\n' "$now" > "${STAMP_FILE}.tmp"
+    mv -f "${STAMP_FILE}.tmp" "$STAMP_FILE"
+    run_emergency_prune_if_needed
+    exit 0
+fi
+
+if [ "$disk_pct" -ge "$HIGH_WATERMARK_PERCENT" ] || [ "$buildkit_mb" -gt "$BUILDKIT_HIGH_WATERMARK_MB" ]; then
+    echo "docker-disk-monitor: watermark triggered (disk=${disk_pct}% >= ${HIGH_WATERMARK_PERCENT}% or buildkit=${buildkit_mb}MB > ${BUILDKIT_HIGH_WATERMARK_MB}MB; docker_root=${docker_root}); pruning data older than ${PROTECT_WINDOW}."
+    run_protected_prune
+    run_emergency_prune_if_needed
+    exit 0
+fi
+
+echo "docker-disk-monitor: watch band (disk=${disk_pct}%, buildkit=${buildkit_mb}MB, docker_root=${docker_root}); below ${HIGH_WATERMARK_PERCENT}% watermark, skipping prune."
+DISKMON_EOF
+
+    # Keep the existing unit names so upgrades replace the old 23-hour timer.
     cat > "$temp_dir/docker-disk-monitor.service" <<'EOF'
 [Unit]
-Description=Prune unused Docker data
+Description=Check Docker disk usage and prune unused Docker data
 After=docker.service
 
 [Service]
 Type=oneshot
 ExecCondition=/usr/bin/systemctl is-active --quiet docker.service
-ExecStart=/usr/bin/docker system prune -a -f
+ExecStart=/usr/local/bin/docker-disk-monitor.sh
 User=root
 EOF
 
     cat > "$temp_dir/docker-disk-monitor.timer" <<'EOF'
 [Unit]
-Description=Prune unused Docker data every 23 hours
+Description=Check Docker disk usage every 30 minutes and run daily cleanup
 
 [Timer]
-OnActiveSec=23h
-OnUnitActiveSec=23h
+OnActiveSec=5m
+OnUnitActiveSec=30m
+RandomizedDelaySec=1m
 Unit=docker-disk-monitor.service
 
 [Install]
 WantedBy=timers.target
 EOF
+
+    if ! sudo cmp -s "$temp_dir/docker-disk-monitor.sh" "/usr/local/bin/docker-disk-monitor.sh"; then
+        sudo install -m 0755 "$temp_dir/docker-disk-monitor.sh" "/usr/local/bin/docker-disk-monitor.sh"
+        changed=1
+    fi
 
     for unit in docker-disk-monitor.service docker-disk-monitor.timer; do
         if ! sudo cmp -s "$temp_dir/$unit" "/etc/systemd/system/$unit"; then
@@ -202,7 +374,6 @@ EOF
         fi
     done
     rm -rf "$temp_dir"
-    sudo rm -f /usr/local/bin/docker-disk-monitor.sh
 
     if [ "$changed" -eq 1 ]; then
         sudo systemctl daemon-reload
