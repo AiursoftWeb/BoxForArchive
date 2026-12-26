@@ -206,7 +206,7 @@ fi
 
 fs_percent() {
     local path=$1
-    "$DF_BIN" -P --output=pcent "$path" 2>/dev/null | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print ($1 == "" ? 0 : $1 + 0) }'
+    "$DF_BIN" --output=pcent "$path" 2>/dev/null | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print ($1 == "" ? 0 : $1 + 0) }'
 }
 
 get_disk_percent() {
