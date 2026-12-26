@@ -205,19 +205,26 @@ else
 fi
 
 fs_percent() {
-    local path=$1
-    "$DF_BIN" --output=pcent "$path" 2>/dev/null | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print ($1 == "" ? 0 : $1 + 0) }'
+    local path=$1 out pct
+    if ! out=$(LC_ALL=C "$DF_BIN" --output=pcent "$path"); then
+        echo "docker-disk-monitor: ERROR: failed to query disk usage for '$path'." >&2
+        return 1
+    fi
+    pct=$(printf '%s\n' "$out" | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 }')
+    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -gt 100 ]; then
+        echo "docker-disk-monitor: ERROR: unexpected df output for '$path': $out" >&2
+        return 1
+    fi
+    printf '%s' "$((10#$pct))"
 }
 
 get_disk_percent() {
     local root_pct docker_pct
-    root_pct=$(fs_percent /)
-    root_pct=${root_pct:-0}
+    root_pct=$(fs_percent /) || return 1
     if [ -d "$docker_root" ]; then
-        docker_pct=$(fs_percent "$docker_root")
-        docker_pct=${docker_pct:-0}
+        docker_pct=$(fs_percent "$docker_root") || return 1
     else
-        docker_pct=0
+        docker_pct=$root_pct
     fi
     if [ "$docker_pct" -gt "$root_pct" ]; then
         printf '%s' "$docker_pct"
